@@ -7,27 +7,30 @@ Requirements:
     pip install cryptography scapy
 
 Usage:
-    python3 srtp_demo.py marseillaise-srtp.pcap
+    python3 srtp_demo.py marseillaise-srtp.pcap [vystup.wav]
+
+The decrypted audio is saved as a WAV file (default: decrypted.wav).
 """
 
 import sys
+import base64
 import struct
 import hmac
 import hashlib
+import wave
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.backends import default_backend
 from scapy.all import rdpcap, UDP
 
-# ── Key material (SDES inline: from SDP) ──────────────────────────────────────
+# Key material (SDES inline: from SDP)
 MASTER_KEY_B64 = "aSBrbm93IGFsbCB5b3VyIGxpdHRsZSBzZWNyZXRz"
 
-import base64
 _raw = base64.b64decode(MASTER_KEY_B64)
 MASTER_KEY  = _raw[:16]   # 128 bits
 MASTER_SALT = _raw[16:]   # 112 bits (14 bytes)
 
-# ── RFC 3711 constants ────────────────────────────────────────────────────────
+# RFC 3711 constants
 KEY_LEN  = 16   # 128-bit AES key
 SALT_LEN = 14   # 112-bit salt
 TAG_LEN  = 10   # 80-bit HMAC-SHA1 auth tag
@@ -38,7 +41,7 @@ MASK112 = (1 << 112) - 1
 RTP_HEADER_MIN = 12  # bytes
 
 
-# ── AES Counter Mode keystream ────────────────────────────────────────────────
+# AES Counter Mode keystream
 def _aes_ctr_keystream(key: bytes, iv_128: int, length: int) -> bytes:
     iv_bytes = (iv_128 & MASK128).to_bytes(16, "big")
     cipher = Cipher(algorithms.AES(key), modes.CTR(iv_bytes), backend=default_backend())
@@ -47,7 +50,7 @@ def _aes_ctr_keystream(key: bytes, iv_128: int, length: int) -> bytes:
     return (enc.update(b"\x00" * (n * 16)) + enc.finalize())[:length]
 
 
-# ── Key Derivation Function (RFC 3711 §4.3.1) ────────────────────────────────
+# Key Derivation Function (RFC 3711 §4.3.1)
 def derive_srtp_keys(master_key: bytes, master_salt: bytes):
     salt112 = int.from_bytes(master_salt, "big") & MASK112
     enc_key  = _aes_ctr_keystream(master_key, (salt112 ^ (0x00 << 48)) << 16, KEY_LEN)
@@ -56,7 +59,7 @@ def derive_srtp_keys(master_key: bytes, master_salt: bytes):
     return enc_key, auth_key, enc_salt
 
 
-# ── SRTP payload decryption (RFC 3711 §4.1) ──────────────────────────────────
+# SRTP payload decryption (RFC 3711 §4.1)
 def srtp_decrypt_payload(enc_key: bytes, enc_salt: bytes,
                          ssrc: int, packet_index: int, ciphertext: bytes) -> bytes:
     salt112 = int.from_bytes(enc_salt, "big") & MASK112
@@ -64,14 +67,14 @@ def srtp_decrypt_payload(enc_key: bytes, enc_salt: bytes,
     return _aes_ctr_keystream(enc_key, iv, len(ciphertext))
 
 
-# ── HMAC-SHA1-80 authentication (RFC 3711 §4.2) ──────────────────────────────
+# HMAC-SHA1-80 authentication (RFC 3711 §4.2)
 def verify_auth(auth_key: bytes, rtp_data: bytes, auth_tag: bytes, roc: int = 0) -> bool:
     msg = rtp_data + struct.pack(">I", roc)
     expected = hmac.new(auth_key, msg, hashlib.sha1).digest()[:TAG_LEN]
     return hmac.compare_digest(expected, auth_tag)
 
 
-# ── RTP header parsing ────────────────────────────────────────────────────────
+# RTP header parsing
 def parse_rtp(data: bytes):
     if len(data) < RTP_HEADER_MIN:
         return None
@@ -101,9 +104,36 @@ def parse_rtp(data: bytes):
     }
 
 
-# ── Main ──────────────────────────────────────────────────────────────────────
+# G.711 A-law -> 16-bit linear PCM (ITU-T G.711)
+def alaw_to_pcm16(sample: int) -> int:
+    sample ^= 0x55
+    value = (sample & 0x0F) << 4
+    segment = (sample & 0x70) >> 4
+    if segment == 0:
+        value += 8
+    elif segment == 1:
+        value += 0x108
+    else:
+        value = (value + 0x108) << (segment - 1)
+    return value if sample & 0x80 else -value
+
+
+ALAW_TABLE = [alaw_to_pcm16(i) for i in range(256)]
+
+
+def save_wav(path: str, alaw_data: bytes, rate: int = 8000):
+    pcm = struct.pack(f"<{len(alaw_data)}h", *(ALAW_TABLE[b] for b in alaw_data))
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(pcm)
+
+
+# Main
 def main():
     pcap_file = sys.argv[1] if len(sys.argv) > 1 else "marseillaise-srtp.pcap"
+    wav_file = sys.argv[2] if len(sys.argv) > 2 else "decrypted.wav"
 
     print(f"Loading {pcap_file} ...")
     packets = rdpcap(pcap_file)
@@ -133,6 +163,7 @@ def main():
     fail = 0
     roc = 0
     prev_seq = None
+    audio = bytearray()
 
     for i, rtp in enumerate(rtp_packets):
         # ROC (Rollover Counter) handling
@@ -143,7 +174,6 @@ def main():
         packet_index = roc * 0x10000 + rtp["seq"]
 
         # Strip auth tag
-        raw = rtp["header"] + rtp["payload"]
         if len(rtp["payload"]) < TAG_LEN:
             continue
         auth_tag = rtp["payload"][-TAG_LEN:]
@@ -161,6 +191,8 @@ def main():
         status = "OK" if auth_ok else "FAIL"
         if auth_ok:
             ok += 1
+            if rtp["payload_type"] == 8:
+                audio += plaintext
         else:
             fail += 1
 
@@ -179,6 +211,12 @@ def main():
     print(f"  Auth FAIL:       {fail}")
     duration_s = len(rtp_packets) * 160 / 8000
     print(f"  Délka audia:     {duration_s:.1f} s  (G.711 a-law, 8 kHz, 20 ms/pkt)")
+
+    if audio:
+        save_wav(wav_file, bytes(audio))
+        print(f"  Zvuk uložen do:  {wav_file}")
+    else:
+        print("  Zvuk neuložen (žádný ověřený paket s G.711 A-law).")
 
     # Print hex dump of first decrypted payload
     rtp0 = rtp_packets[0]
