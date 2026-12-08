@@ -1,0 +1,63 @@
+# Virtuální laboratoř: hovor mezi dvěma softphony se SRTP a výměnou klíčů SDES.
+# SIP jde záměrně bez TLS, takže odposlech vidí klíče v SDP.
+name: srtp-lab
+
+x-phone: &phone
+  build: ./phone
+  image: mkzo-srtp-phone
+  volumes:
+    - ./audio:/audio:ro
+
+services:
+  # volaný: čeká na hovor, automaticky ho přijme a přehraje bob.wav
+  bob:
+    <<: *phone
+    networks:
+      voip:
+        ipv4_address: 10.55.0.20
+    command: >
+      sh -c "sleep 120 | pjsua --null-audio --no-tcp --clock-rate=8000
+      --use-srtp=2 --srtp-secure=0 --dis-codec=PCMU --no-vad
+      --auto-answer=200 --play-file=/audio/bob.wav --auto-play
+      --id=sip:bob@10.55.0.20 --log-level=3 --app-log-level=3"
+
+  # odposlech: sdílí síťové rozhraní s Bobem (obdoba zrcadleného portu na přepínači)
+  sniffer:
+    image: mkzo-srtp-phone
+    network_mode: "service:bob"
+    cap_add: [NET_RAW, NET_ADMIN]
+    volumes:
+      - ./out:/out
+    command: tcpdump -i eth0 -U -w /out/hovor.pcap udp
+
+  # volající: zavolá Bobovi, přehraje alice.wav a po 14 s zavěsí
+  alice:
+    <<: *phone
+    profiles: [hovor]
+    networks:
+      voip:
+        ipv4_address: 10.55.0.10
+    command: >
+      sh -c "sleep 17 | pjsua --null-audio --no-tcp --clock-rate=8000
+      --use-srtp=2 --srtp-secure=0 --dis-codec=PCMU --no-vad
+      --play-file=/audio/alice.wav --auto-play --duration=14
+      --id=sip:alice@10.55.0.10 --log-level=3 --app-log-level=3
+      sip:bob@10.55.0.20"
+
+  # útočník: z odposlechu vytáhne klíče a hovor dešifruje
+  decrypt:
+    build: ./decrypt
+    image: mkzo-srtp-decrypt
+    profiles: [hovor]
+    network_mode: none
+    volumes:
+      - ..:/work:ro
+      - ./out:/out
+    command: python srtp_demo.py /out/hovor.pcap --out /out
+
+networks:
+  voip:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.55.0.0/24
